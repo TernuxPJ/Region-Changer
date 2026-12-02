@@ -1,0 +1,14 @@
+{
+  "name": "region-changer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone Cloudflare Worker for switching Workers & Pages Placement regions across GCP, AWS, and Azure.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  }
+}
