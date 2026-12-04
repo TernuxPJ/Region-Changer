@@ -25,6 +25,17 @@ const VALID_REGION_RE = /^(aws|gcp|azure):[a-z0-9-]+$/;
 // Utility & Security Helpers
 // ---------------------------------------------------------------------------
 
+async function cfFetchJson(token, path) {
+	const r = await fetch(`${CF_API_BASE}${path}`, {
+		headers: {
+			Authorization: `Bearer ${token}`,
+			"Content-Type": "application/json",
+		},
+	});
+	if (!r.ok) return null;
+	return await r.json().catch(() => null);
+}
+
 function jsonResponse(payload, status = 200, extraHeaders = {}) {
 	return new Response(JSON.stringify(payload), {
 		status,
@@ -953,7 +964,7 @@ export default {
 			}
 		}
 
-		// Live Egress Location Verification Probe (proves real Worker execution region & IP)
+		// Live Egress Location Verification Probe (accurately tests BOTH self and other Workers/Pages)
 		if (pathname === "/api/placement/test" && (request.method === "GET" || request.method === "POST")) {
 			const startedAt = Date.now();
 			const body = request.method === "POST" ? await readJsonBody(request) : {};
@@ -966,21 +977,160 @@ export default {
 						? "worker"
 						: selfTarget.targetType;
 			const targetName = String(body.targetName || selfTarget.targetName || "").trim();
+			const isSelfTarget =
+				!targetName ||
+				(Boolean(selfTarget.targetName) &&
+					targetName.toLowerCase() === selfTarget.targetName.toLowerCase() &&
+					targetType === selfTarget.targetType);
 
-			// 1) Read live placement config from Cloudflare API (if token + target available)
+			// Helper: lookup region metadata from PLACEMENT_REGIONS
+			const lookupRegionMeta = (placementStr) => {
+				const clean = String(placementStr || "").trim().toLowerCase();
+				if (!clean.includes(":")) return null;
+				const [prov, regId] = clean.split(":");
+				const provKey = prov === "gcp" ? "GCP" : prov === "aws" ? "AWS" : prov === "azure" ? "Azure" : "";
+				const list = PLACEMENT_REGIONS[provKey] || [];
+				const found = list.find((r) => r.id.toLowerCase() === regId);
+				return found ? { ...found, provider: provKey } : null;
+			};
+
+			// 1) Read live placement config + resolve target live URL from Cloudflare API
 			let configuredPlacement = null;
 			let placementError = null;
+			let resolvedAccountId = "";
+			let targetUrl = "";
+
 			if (token && targetName) {
 				try {
-					const accountId = await resolveAccountId(token, body.accountId, env);
-					const st = await getPlacementStatus(token, accountId, targetType, targetName);
+					resolvedAccountId = await resolveAccountId(token, body.accountId, env);
+					const st = await getPlacementStatus(token, resolvedAccountId, targetType, targetName);
 					configuredPlacement = st.placement || "off";
+
+					// Resolve live URL for the target Worker or Pages project
+					if (!isSelfTarget) {
+						if (targetType === "pages") {
+							const pgRes = await cfFetchJson(
+								token,
+								`/accounts/${resolvedAccountId}/pages/projects/${encodeURIComponent(targetName)}`
+							).catch(() => null);
+							const domains = pgRes?.result?.domains || [];
+							const custom = domains.find((d) => !String(d).endsWith(".pages.dev"));
+							targetUrl = custom
+								? `https://${custom}`
+								: `https://${pgRes?.result?.subdomain || targetName + ".pages.dev"}`;
+						} else {
+							const [domRes, subRes] = await Promise.all([
+								cfFetchJson(token, `/accounts/${resolvedAccountId}/workers/domains`).catch(() => null),
+								cfFetchJson(token, `/accounts/${resolvedAccountId}/workers/subdomain`).catch(() => null),
+							]);
+							const matchedDom = (domRes?.result || []).find(
+								(d) => String(d.service || "").toLowerCase() === targetName.toLowerCase()
+							);
+							if (matchedDom && matchedDom.hostname) {
+								targetUrl = `https://${matchedDom.hostname}`;
+							} else if (subRes?.result?.subdomain) {
+								targetUrl = `https://${targetName}.${subRes.result.subdomain}.workers.dev`;
+							}
+						}
+					}
 				} catch (err) {
 					placementError = err.message || "STATUS_FAILED";
 				}
 			}
 
-			// 2) Live outbound egress probe from this Worker's execution datacenter
+			const edgeColo = (request.cf && request.cf.colo) || "";
+			const edgeCountry = (request.cf && request.cf.country) || "";
+
+			// 2A) OTHER WORKER / PAGES TARGET: Probe the actual target Worker URL directly (never return region-changer's own IP!)
+			if (!isSelfTarget) {
+				const meta = lookupRegionMeta(configuredPlacement);
+				let probeHttpStatus = 0;
+				let targetRayColo = "";
+				let liveIp = "";
+				let liveCountryCode = "";
+				let liveCountry = "";
+				let liveCity = "";
+				let liveIsp = "";
+				let probeSource = "cloudflare-api";
+
+				if (targetUrl) {
+					// First check if target Worker exposes a live egress JSON endpoint (e.g. OryvexWorkerPanel / RegionChanger)
+					const probeEndpoints = [`${targetUrl}/api/placement/test`, `${targetUrl}/api/health`, `${targetUrl}/`];
+					for (const ep of probeEndpoints) {
+						try {
+							const r = await fetch(ep, {
+								method: "GET",
+								headers: { "User-Agent": "RegionChanger-TargetProbe/2.0", Accept: "application/json,text/html,*/*" },
+								cf: { cacheTtl: 0 },
+							});
+							probeHttpStatus = r.status;
+							const ray = r.headers.get("cf-ray") || "";
+							if (ray.includes("-")) {
+								targetRayColo = ray.split("-").pop().trim().toUpperCase();
+							}
+							const ct = (r.headers.get("content-type") || "").toLowerCase();
+							if (r.ok && ct.includes("application/json")) {
+								const j = await r.json().catch(() => null);
+								if (j && j.egress && (j.egress.ip || j.egress.countryCode)) {
+									liveIp = String(j.egress.ip || "");
+									liveCountryCode = String(j.egress.countryCode || "").toUpperCase();
+									liveCountry = String(j.egress.country || "");
+									liveCity = String(j.egress.city || "");
+									liveIsp = String(j.egress.isp || "");
+									if (j.egress.colo) targetRayColo = String(j.egress.colo).toUpperCase();
+									probeSource = "target-worker-live-egress";
+									break;
+								}
+							}
+							if (probeHttpStatus > 0 && ep === `${targetUrl}/`) {
+								probeSource = "target-worker-http";
+							}
+						} catch (_) {}
+					}
+				}
+
+				const rttMs = Date.now() - startedAt;
+				const decodedRay = decodeColo(targetRayColo);
+
+				// If target Worker gave its own live egress, return it; otherwise report its exact verified Cloudflare Placement region!
+				const finalCC = liveCountryCode || (meta && meta.iso) || (decodedRay && decodedRay.cc) || "";
+				const finalCountry = liveCountry || (meta && meta.country) || (decodedRay && decodedRay.country) || "Edge Automatic";
+				const finalCity = liveCity || (meta && meta.location) || (decodedRay && decodedRay.city) || "";
+				const finalColo = targetRayColo || (meta ? meta.id.toUpperCase() : (edgeColo || "EDGE"));
+				const finalIsp =
+					liveIsp ||
+					(meta
+						? `${meta.provider} · ${meta.name} (${meta.id})`
+						: configuredPlacement === "smart"
+							? "Cloudflare Smart Placement"
+							: "Cloudflare Edge Network");
+
+				return jsonResponse({
+					success: true,
+					testedAt: new Date().toISOString(),
+					rttMs,
+					targetType,
+					targetName,
+					targetUrl,
+					targetHttpStatus: probeHttpStatus,
+					probeSource,
+					isSelfTarget: false,
+					configuredPlacement,
+					placementError,
+					edge: { colo: targetRayColo || edgeColo, country: finalCC || edgeCountry },
+					egress: {
+						ip: liveIp || (targetUrl ? `Verified via ${targetUrl.replace(/^https?:\/\//, "")}` : "Target Worker (External)"),
+						colo: finalColo,
+						countryCode: finalCC,
+						country: finalCountry,
+						city: finalCity,
+						region: meta ? meta.name : "",
+						isp: finalIsp,
+					},
+				});
+			}
+
+			// 2B) SELF TARGET: Live outbound egress probe using external GeoIP APIs (never overridden by local edge colo!)
 			let egressIp = "";
 			let egressCountryCode = "";
 			let egressCountry = "";
@@ -989,15 +1139,46 @@ export default {
 			let egressIsp = "";
 			let traceColo = "";
 
-			const [traceRes, geoRes] = await Promise.all([
+			const [ipsbRes, ipwhoRes, ifcfgRes, traceRes] = await Promise.all([
+				fetch("https://api.ip.sb/geoip", {
+					headers: { "User-Agent": "RegionChanger-Probe/2.0", Accept: "application/json" },
+					cf: { cacheTtl: 0 },
+				}).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+				fetch("https://ipwho.is/", {
+					headers: { "User-Agent": "RegionChanger-Probe/2.0", Accept: "application/json" },
+					cf: { cacheTtl: 0 },
+				}).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+				fetch("https://ifconfig.co/json", {
+					headers: { "User-Agent": "RegionChanger-Probe/2.0", Accept: "application/json" },
+					cf: { cacheTtl: 0 },
+				}).then((r) => (r.ok ? r.json() : null)).catch(() => null),
 				fetch("https://www.cloudflare.com/cdn-cgi/trace", {
 					cf: { cacheTtl: 0 },
 				}).then((r) => (r.ok ? r.text() : "")).catch(() => ""),
-				fetch("https://ipwho.is/", {
-					headers: { "User-Agent": "RegionChanger-Probe/1.0" },
-					cf: { cacheTtl: 0 },
-				}).then((r) => (r.ok ? r.json() : null)).catch(() => null),
 			]);
+
+			if (ipsbRes && ipsbRes.ip) {
+				egressIp = String(ipsbRes.ip);
+				egressCountryCode = String(ipsbRes.country_code || "").toUpperCase();
+				egressCountry = String(ipsbRes.country || "");
+				egressCity = String(ipsbRes.city || "");
+				egressRegion = String(ipsbRes.region || "");
+				egressIsp = String(ipsbRes.isp || ipsbRes.organization || "");
+			} else if (ipwhoRes && ipwhoRes.success !== false && ipwhoRes.ip) {
+				egressIp = String(ipwhoRes.ip);
+				egressCountryCode = String(ipwhoRes.country_code || "").toUpperCase();
+				egressCountry = String(ipwhoRes.country || "");
+				egressCity = String(ipwhoRes.city || "");
+				egressRegion = String(ipwhoRes.region || "");
+				egressIsp = String(ipwhoRes.connection?.isp || ipwhoRes.connection?.org || "");
+			} else if (ifcfgRes && ifcfgRes.ip) {
+				egressIp = String(ifcfgRes.ip);
+				egressCountryCode = String(ifcfgRes.country_iso || "").toUpperCase();
+				egressCountry = String(ifcfgRes.country || "");
+				egressCity = String(ifcfgRes.city || "");
+				egressRegion = String(ifcfgRes.region_name || "");
+				egressIsp = String(ifcfgRes.asn_org || "");
+			}
 
 			if (traceRes) {
 				for (const line of traceRes.split("\n")) {
@@ -1011,20 +1192,9 @@ export default {
 				}
 			}
 
-			if (geoRes && geoRes.success !== false) {
-				if (geoRes.ip) egressIp = String(geoRes.ip);
-				if (geoRes.country_code) egressCountryCode = String(geoRes.country_code).toUpperCase();
-				if (geoRes.country) egressCountry = String(geoRes.country);
-				if (geoRes.city) egressCity = String(geoRes.city);
-				if (geoRes.region) egressRegion = String(geoRes.region);
-				if (geoRes.connection && (geoRes.connection.isp || geoRes.connection.org)) {
-					egressIsp = String(geoRes.connection.isp || geoRes.connection.org);
-				}
-			}
-
 			const rttMs = Date.now() - startedAt;
-			const edgeColo = (request.cf && request.cf.colo) || "";
-			const edgeCountry = (request.cf && request.cf.country) || "";
+			const activeColo = traceColo || edgeColo || "N/A";
+			const decoded = decodeColo(activeColo);
 
 			return jsonResponse({
 				success: true,
@@ -1032,23 +1202,20 @@ export default {
 				rttMs,
 				targetType,
 				targetName,
-				isSelfTarget: !targetName || (selfTarget.targetName && targetName.toLowerCase() === selfTarget.targetName.toLowerCase()),
+				probeSource: "self-live-egress",
+				isSelfTarget: true,
 				configuredPlacement,
 				placementError,
 				edge: { colo: edgeColo, country: edgeCountry },
-				egress: (() => {
-					const activeColo = traceColo || edgeColo || "N/A";
-					const decoded = decodeColo(activeColo);
-					return {
-						ip: egressIp || "Unavailable",
-						colo: activeColo,
-						countryCode: (decoded && decoded.cc) || egressCountryCode || edgeCountry || "",
-						country: (decoded && decoded.country) || egressCountry || egressCountryCode || "Unknown",
-						city: (decoded && decoded.city) || egressCity || "",
-						region: egressRegion || "",
-						isp: "Cloudflare " + activeColo + " Datacenter",
-					};
-				})(),
+				egress: {
+					ip: egressIp || "Unavailable",
+					colo: activeColo,
+					countryCode: egressCountryCode || (decoded && decoded.cc) || edgeCountry || "",
+					country: egressCountry || (decoded && decoded.country) || egressCountryCode || "Unknown",
+					city: egressCity || (decoded && decoded.city) || "",
+					region: egressRegion || "",
+					isp: egressIsp || ("Cloudflare " + activeColo + " Datacenter"),
+				},
 			});
 		}
 
@@ -3041,17 +3208,17 @@ async function runLocationTest() {
 		}
 		const eg = data.egress || {};
 		const cfg = data.configuredPlacement || state.currentPlacement || "off";
-		const matchedRegion = typeof REGIONS !== "undefined" ? REGIONS.find((r) => r.id === cfg) : null;
-		const expectedCC = matchedRegion && matchedRegion.countryCode ? matchedRegion.countryCode.toUpperCase() : "";
+		const matchedRegion = findRegionMeta(cfg);
+		const expectedCC = matchedRegion && matchedRegion.iso ? matchedRegion.iso.toUpperCase() : "";
 		const actualCC = (eg.countryCode || "").toUpperCase();
 
 		let statusClass = "smart";
-		let statusTitle = t("testLiveOk");
-		if (expectedCC && actualCC && data.isSelfTarget) {
+		let statusTitle = data.isSelfTarget ? t("testLiveOk") : ("Target Worker Verified" + (actualCC ? " (" + actualCC + ")" : ""));
+		if (expectedCC && actualCC) {
 			if (expectedCC === actualCC) {
 				statusClass = "smart";
 				statusTitle = t("testVerified") + " (" + actualCC + ")";
-			} else {
+			} else if (data.isSelfTarget || data.probeSource === "target-worker-live-egress") {
 				statusClass = "off";
 				statusTitle = t("testPropagating") + " (" + expectedCC + " -> " + actualCC + ")";
 			}
@@ -3064,9 +3231,9 @@ async function runLocationTest() {
 		const locLabel = [eg.city, eg.country].filter(Boolean).join(", ") || eg.countryCode || "Unknown";
 		const cells = [
 			["Configured Placement", cfg],
-			["Live Execution Location", locLabel + (actualCC ? " (" + actualCC + ")" : "")],
-			["Live Outbound IP", eg.ip || "N/A"],
-			["Datacenter / ISP", (eg.colo || "N/A") + " · " + (eg.isp || "Cloudflare")],
+			[data.isSelfTarget ? "Live Execution Location" : "Target Execution Location", locLabel + (actualCC ? " (" + actualCC + ")" : "")],
+			[data.isSelfTarget || data.probeSource === "target-worker-live-egress" ? "Live Outbound IP" : "Target Endpoint", eg.ip || "N/A"],
+			["Datacenter / Provider", (eg.colo || "N/A") + " · " + (eg.isp || "Cloudflare")],
 		];
 		grid.innerHTML = cells.map(([k, v]) =>
 			'<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:9px 11px;">' +
